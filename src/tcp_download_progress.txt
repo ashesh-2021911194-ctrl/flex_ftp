@@ -1,0 +1,574 @@
+
+function App{
+// 3. Add a function to initiate TCP-RDT downloads
+  const startTcpRdtDownload = async (category, subfolder, filename, resumeFrom = 0) => {
+    try {
+      const response = await fetch(`http://localhost:5000/api/download/tcp/${category}/${subfolder}/${filename}`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ resumeFrom })
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        console.log('TCP-RDT download initiated:', data);
+        
+        // Optionally, you can add a notification or update UI
+        // The TcpRdtProgress component will handle the real-time updates
+        
+        return data;
+      } else {
+        throw new Error('Failed to initiate TCP-RDT download');
+      }
+    } catch (err) {
+      console.error('Error starting TCP-RDT download:', err);
+      throw err;
+    }
+  };
+
+<FileExplorer 
+          token={localStorage.getItem('token')}
+          onDownloadStart={handleDownloadStart}
+          onPlay={handlePlay}
+          onError={(message) => showSnackbar(message, 'error')}
+          onTcpRdtDownload={startTcpRdtDownload} // Pass the function
+        />
+
+}
+function sidebar{
+<ListItem
+            button
+            selected={activeTab === 'tcp-rdt'}
+            onClick={() => setActiveTab('tcp-rdt')}
+          >
+            <ListItemIcon><NetworkCheckIcon /></ListItemIcon>
+            <ListItemText primary="TCP-RDT Downloads" />
+            {activeTcpRdtCount > 0 && (
+              <Badge badgeContent={activeTcpRdtCount} color="secondary" />
+            )}
+          </ListItem>}
+
+function FileExplorer{
+  // Example for FileList component:
+const handleTcpRdtDownload = async (file) => {
+  try {
+    setDownloading(prev => ({ ...prev, [file.name]: true }));
+    
+    const response = await fetch(`http://localhost:5000/api/download/tcp/${file.category}/${file.subfolder}/${file.name}`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ resumeFrom: 0 })
+    });
+
+    if (!response.ok) {
+      throw new Error('Failed to initiate download');
+    }
+
+    const data = await response.json();
+    
+    enqueueSnackbar(`TCP-RDT download started for ${file.name}`, { 
+      variant: 'success' 
+    });
+  } catch (err) {
+    enqueueSnackbar(`Failed to start TCP-RDT download: ${err.message}`, { 
+      variant: 'error' 
+    });
+  } finally {
+    setDownloading(prev => ({ ...prev, [file.name]: false }));
+  }
+};
+<Tooltip title="Download with TCP-RDT Protocol">
+  <IconButton
+    onClick={() => handleTcpRdtDownload({
+      ...file,
+      category: selectedCategory,
+      subfolder: subsection.label
+    })}
+    disabled={downloading[file.name]}
+    color="secondary"
+  >
+    <NetworkCheck />
+  </IconButton>
+</Tooltip>}
+
+
+
+// Fixed TCP-RDT Download Progress Component
+function TcpRdtProgress({ token }) {
+  const [downloads, setDownloads] = useState([]);
+  const [expandedItems, setExpandedItems] = useState(new Set());
+  const [wsConnections, setWsConnections] = useState(new Map());
+
+  // Handle WebSocket message properly
+  const handleWebSocketMessage = useCallback((downloadId, message) => {
+    console.log(`WebSocket message for ${downloadId}:`, message);
+    
+    setDownloads(prev => prev.map(download => {
+      if (download.downloadId === downloadId) {
+        switch (message.type) {
+          case 'START_CONFIRMED':
+            return {
+              ...download,
+              status: 'downloading',
+              fileSize: message.fileSize,
+              windowSize: message.windowSize
+            };
+          case 'DATA':
+            // Update progress based on data packets
+            const progress = Math.round((message.position / message.fileSize) * 100);
+            return {
+              ...download,
+              downloaded: message.position,
+              progress: progress,
+              status: 'downloading'
+            };
+          case 'COMPLETED':
+            return {
+              ...download,
+              status: 'completed',
+              progress: 100,
+              downloaded: download.fileSize,
+              rdtStats: {
+                ...download.rdtStats,
+                packetsTransmitted: message.totalPackets,
+                packetsReceived: message.totalAcks,
+                packetsRetransmitted: message.retransmissions,
+                averageRTT: message.averageRTT
+              }
+            };
+          case 'ERROR':
+            return {
+              ...download,
+              status: 'error',
+              error: message.message
+            };
+          case 'PAUSED':
+            return {
+              ...download,
+              status: 'paused'
+            };
+          case 'RESUMED':
+            return {
+              ...download,
+              status: 'downloading'
+            };
+          default:
+            return download;
+        }
+      }
+      return download;
+    }));
+  }, []);
+
+  // Establish WebSocket connection with proper message handling
+  const establishWebSocketConnection = useCallback((download) => {
+    if (wsConnections.has(download.downloadId)) {
+      return; // Connection already exists
+    }
+
+    console.log(`Establishing WebSocket for ${download.downloadId}`);
+    const ws = new WebSocket('ws://localhost:5000');
+    
+    ws.onopen = () => {
+      console.log(`WebSocket connected for download ${download.downloadId}`);
+      
+      // Send START_DOWNLOAD message
+      ws.send(JSON.stringify({
+        type: 'START_DOWNLOAD',
+        downloadId: download.downloadId,
+        filePath: download.filePath,
+        resumeFrom: download.downloaded || 0
+      }));
+      
+      setWsConnections(prev => new Map(prev).set(download.downloadId, ws));
+    };
+    
+    ws.onmessage = (event) => {
+      try {
+        const message = JSON.parse(event.data);
+        handleWebSocketMessage(download.downloadId, message);
+        
+        // Send ACK for DATA packets
+        if (message.type === 'DATA') {
+          ws.send(JSON.stringify({
+            type: 'ACK',
+            ackNumber: message.sequenceNumber,
+            timestamp: message.timestamp
+          }));
+        }
+      } catch (err) {
+        console.error('Error parsing WebSocket message:', err);
+      }
+    };
+    
+    ws.onclose = () => {
+      console.log(`WebSocket disconnected for download ${download.downloadId}`);
+      setWsConnections(prev => {
+        const newMap = new Map(prev);
+        newMap.delete(download.downloadId);
+        return newMap;
+      });
+    };
+    
+    ws.onerror = (error) => {
+      console.error(`WebSocket error for download ${download.downloadId}:`, error);
+    };
+    
+    // Store the connection
+    setWsConnections(prev => new Map(prev).set(download.downloadId, ws));
+  }, [handleWebSocketMessage, wsConnections]);
+
+  // Fetch downloads and establish connections
+  const fetchDownloads = useCallback(async () => {
+    if (!token) return;
+    
+    try {
+      const response = await fetch('http://localhost:5000/api/downloads', {
+        headers: {
+          'Authorization': `Bearer ${token}`
+        }
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        const tcpRdtDownloads = Array.isArray(data) ? 
+          data.filter(d => d && d.protocol === 'tcp-rdt') : [];
+        
+        setDownloads(tcpRdtDownloads);
+        
+        // Establish WebSocket connections for active downloads
+        tcpRdtDownloads.forEach(download => {
+          if ((download.status === 'downloading' || download.status === 'pending') && 
+              !wsConnections.has(download.downloadId)) {
+            establishWebSocketConnection(download);
+          }
+        });
+      }
+    } catch (err) {
+      console.error('Error fetching TCP-RDT downloads:', err);
+    }
+  }, [token, wsConnections, establishWebSocketConnection]);
+
+  const controlDownload = async (downloadId, action) => {
+    const ws = wsConnections.get(downloadId);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({
+        type: action,
+        downloadId
+      }));
+    }
+  };
+
+  const toggleExpanded = (downloadId) => {
+    setExpandedItems(prev => {
+      const newSet = new Set(prev);
+      if (newSet.has(downloadId)) {
+        newSet.delete(downloadId);
+      } else {
+        newSet.add(downloadId);
+      }
+      return newSet;
+    });
+  };
+
+  const formatBytes = (bytes) => {
+    if (bytes === 0) return '0 B';
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+  };
+
+  const formatTime = (ms) => {
+    const seconds = Math.floor(ms / 1000);
+    const minutes = Math.floor(seconds / 60);
+    const hours = Math.floor(minutes / 60);
+    
+    if (hours > 0) {
+      return `${hours}h ${minutes % 60}m ${seconds % 60}s`;
+    } else if (minutes > 0) {
+      return `${minutes}m ${seconds % 60}s`;
+    } else {
+      return `${seconds}s`;
+    }
+  };
+
+  const getStatusColor = (status) => {
+    switch (status) {
+      case 'downloading': return 'primary';
+      case 'completed': return 'success';
+      case 'paused': return 'warning';
+      case 'error': return 'error';
+      case 'pending': return 'info';
+      default: return 'default';
+    }
+  };
+
+  const getStatusIcon = (status) => {
+    switch (status) {
+      case 'downloading': return <SpeedIcon />;
+      case 'completed': return <CheckCircleIcon />;
+      case 'paused': return <PauseIcon />;
+      case 'error': return <ErrorIcon />;
+      case 'pending': return <InfoIcon />;
+      default: return <NetworkCheckIcon />;
+    }
+  };
+
+  useEffect(() => {
+    fetchDownloads();
+    const interval = setInterval(fetchDownloads, 2000);
+    return () => {
+      clearInterval(interval);
+      // Close all WebSocket connections
+      wsConnections.forEach(ws => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        }
+      });
+    };
+  }, [fetchDownloads]);
+
+  if (downloads.length === 0) {
+    return (
+      <Box sx={{ p: 2, textAlign: 'center' }}>
+        <NetworkCheckIcon sx={{ fontSize: 48, color: 'text.secondary', mb: 2 }} />
+        <Typography variant="h6" color="text.secondary">
+          No TCP-RDT Downloads
+        </Typography>
+        <Typography variant="body2" color="text.secondary">
+          TCP-RDT downloads will appear here with detailed protocol information
+        </Typography>
+      </Box>
+    );
+  }
+
+  return (
+    <Box sx={{ p: 1 }}>
+      <Typography variant="h6" gutterBottom sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+        <NetworkCheckIcon />
+        TCP-RDT Downloads ({downloads.length})
+      </Typography>
+      
+      <List dense>
+        {downloads.map((download) => (
+          <Card key={download.downloadId} sx={{ mb: 1, borderRadius: 1 }}>
+            <CardContent sx={{ p: 1.5, '&:last-child': { pb: 1.5 } }}>
+              {/* Header */}
+              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1 }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flex: 1 }}>
+                  {getStatusIcon(download.status)}
+                  <Typography variant="subtitle2" noWrap sx={{ maxWidth: 150 }}>
+                    {download.filename}
+                  </Typography>
+                </Box>
+                
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                  <Chip
+                    label={download.status}
+                    color={getStatusColor(download.status)}
+                    size="small"
+                  />
+                  
+                  {download.status === 'downloading' && (
+                    <>
+                      <IconButton
+                        size="small"
+                        onClick={() => controlDownload(download.downloadId, 'PAUSE')}
+                      >
+                        <PauseIcon fontSize="small" />
+                      </IconButton>
+                      <IconButton
+                        size="small"
+                        onClick={() => controlDownload(download.downloadId, 'CANCEL')}
+                      >
+                        <StopIcon fontSize="small" />
+                      </IconButton>
+                    </>
+                  )}
+                  
+                  {download.status === 'paused' && (
+                    <IconButton
+                      size="small"
+                      onClick={() => controlDownload(download.downloadId, 'RESUME')}
+                    >
+                      <PlayArrowIcon fontSize="small" />
+                    </IconButton>
+                  )}
+                  
+                  <IconButton
+                    size="small"
+                    onClick={() => toggleExpanded(download.downloadId)}
+                  >
+                    {expandedItems.has(download.downloadId) ? <ExpandLess /> : <ExpandMore />}
+                  </IconButton>
+                </Box>
+              </Box>
+
+              {/* Progress Bar */}
+              <Box sx={{ mb: 1 }}>
+                <LinearProgress
+                  variant="determinate"
+                  value={download.progress || 0}
+                  sx={{ height: 6, borderRadius: 3 }}
+                />
+                <Box sx={{ display: 'flex', justifyContent: 'space-between', mt: 0.5 }}>
+                  <Typography variant="caption">
+                    {download.progress || 0}% • {formatBytes(download.downloaded || 0)} / {formatBytes(download.fileSize || 0)}
+                  </Typography>
+                  <Typography variant="caption">
+                    {download.speed || '0 B/s'}
+                  </Typography>
+                </Box>
+              </Box>
+
+              {/* Quick RDT Stats */}
+              <Grid container spacing={1} sx={{ mb: 1 }}>
+                <Grid item xs={6}>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                    <DataUsageIcon fontSize="small" color="action" />
+                    <Typography variant="caption">
+                      Packets: {download.rdtStats?.packetsTransmitted || 0}
+                    </Typography>
+                  </Box>
+                </Grid>
+                <Grid item xs={6}>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                    <TimelineIcon fontSize="small" color="action" />
+                    <Typography variant="caption">
+                      RTT: {download.rdtStats?.averageRTT || 0}ms
+                    </Typography>
+                  </Box>
+                </Grid>
+              </Grid>
+
+              {/* Expanded Details */}
+              <Collapse in={expandedItems.has(download.downloadId)}>
+                <Divider sx={{ my: 1 }} />
+                
+                {/* Error Display */}
+                {download.status === 'error' && download.error && (
+                  <Alert severity="error" sx={{ mb: 2 }}>
+                    {download.error}
+                  </Alert>
+                )}
+                
+                {/* Detailed RDT Statistics */}
+                <Typography variant="subtitle2" gutterBottom>
+                  RDT Protocol Statistics
+                </Typography>
+                
+                <Grid container spacing={1} sx={{ mb: 2 }}>
+                  <Grid item xs={6}>
+                    <Box sx={{ p: 1, bgcolor: 'grey.50', borderRadius: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        Packets Transmitted
+                      </Typography>
+                      <Typography variant="body2" fontWeight="bold">
+                        {download.rdtStats?.packetsTransmitted || 0}
+                      </Typography>
+                    </Box>
+                  </Grid>
+                  <Grid item xs={6}>
+                    <Box sx={{ p: 1, bgcolor: 'grey.50', borderRadius: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        Packets Received
+                      </Typography>
+                      <Typography variant="body2" fontWeight="bold">
+                        {download.rdtStats?.packetsReceived || 0}
+                      </Typography>
+                    </Box>
+                  </Grid>
+                  <Grid item xs={6}>
+                    <Box sx={{ p: 1, bgcolor: 'grey.50', borderRadius: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        Retransmissions
+                      </Typography>
+                      <Typography variant="body2" fontWeight="bold" color="warning.main">
+                        {download.rdtStats?.packetsRetransmitted || 0}
+                      </Typography>
+                    </Box>
+                  </Grid>
+                  <Grid item xs={6}>
+                    <Box sx={{ p: 1, bgcolor: 'grey.50', borderRadius: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        Timeouts
+                      </Typography>
+                      <Typography variant="body2" fontWeight="bold" color="error.main">
+                        {download.rdtStats?.timeouts || 0}
+                      </Typography>
+                    </Box>
+                  </Grid>
+                  <Grid item xs={6}>
+                    <Box sx={{ p: 1, bgcolor: 'grey.50', borderRadius: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        Window Size
+                      </Typography>
+                      <Typography variant="body2" fontWeight="bold">
+                        {download.rdtStats?.windowSize || 0}
+                      </Typography>
+                    </Box>
+                  </Grid>
+                  <Grid item xs={6}>
+                    <Box sx={{ p: 1, bgcolor: 'grey.50', borderRadius: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        Error Rate
+                      </Typography>
+                      <Typography variant="body2" fontWeight="bold" color="error.main">
+                        {(download.rdtStats?.errorRate || 0).toFixed(2)}%
+                      </Typography>
+                    </Box>
+                  </Grid>
+                </Grid>
+
+                {/* Performance Metrics */}
+                <Typography variant="subtitle2" gutterBottom>
+                  Performance Metrics
+                </Typography>
+                
+                <Grid container spacing={1}>
+                  <Grid item xs={12}>
+                    <Box sx={{ p: 1, bgcolor: 'primary.50', borderRadius: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        Average RTT
+                      </Typography>
+                      <Typography variant="body2" fontWeight="bold">
+                        {download.rdtStats?.averageRTT || 0}ms
+                      </Typography>
+                    </Box>
+                  </Grid>
+                  <Grid item xs={12}>
+                    <Box sx={{ p: 1, bgcolor: 'success.50', borderRadius: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        Throughput
+                      </Typography>
+                      <Typography variant="body2" fontWeight="bold">
+                        {formatBytes(download.rdtStats?.throughput || 0)}/s
+                      </Typography>
+                    </Box>
+                  </Grid>
+                  <Grid item xs={12}>
+                    <Box sx={{ p: 1, bgcolor: 'grey.50', borderRadius: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        Elapsed Time
+                      </Typography>
+                      <Typography variant="body2" fontWeight="bold">
+                        {formatTime(Date.now() - (download.startTime || Date.now()))}
+                      </Typography>
+                    </Box>
+                  </Grid>
+                </Grid>
+              </Collapse>
+            </CardContent>
+          </Card>
+        ))}
+      </List>
+    </Box>
+  );
+}
