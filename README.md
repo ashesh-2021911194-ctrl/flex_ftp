@@ -1,3 +1,27 @@
+flexFTP
+
+Overview
+
+flexFTP is a custom file transfer system implementing a Reliable Data Transfer (RDT) protocol over TCP with congestion control mechanisms and role-based file management.
+
+Features
+	•	Custom reliable data transfer protocol
+	•	Admin panel for file upload and management
+	•	User interface for secure file downloads
+	•	Resume support for large file downloads
+	•	Network statistics monitoring (RTT, packet loss, throughput)
+
+Tech Stack
+
+React • Node.js • PostgreSQL • JWT • Custom TCP Protocol
+
+Goal
+
+To demonstrate transport-layer protocol design and reliable file transfer with congestion-aware communication.
+
+
+
+
 # Getting Started with Create React App
 
 This project was bootstrapped with [Create React App](https://github.com/facebook/create-react-app).
